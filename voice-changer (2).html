@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice changer</title>
+<style>
+:root{--bg:#e9eef7;--ink:#17204a;--card:#fff;--hot:#e2386f;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#121735;--ink:#eef0ff;--card:#202752;--hot:#ff6b9b;color-scheme:dark}}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px system-ui,sans-serif}
+main{max-width:420px;margin:auto;padding:20px}
+canvas{width:100%;height:110px;background:var(--card);border-radius:16px}
+button{font:inherit;padding:14px;border:2px solid var(--ink);border-radius:12px;background:var(--card);color:var(--ink)}
+button[aria-pressed=true]{background:var(--hot);border-color:var(--hot);color:#fff}
+#grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:14px 0}
+#go{width:100%;font-weight:700;margin-top:14px}
+input{width:100%;accent-color:var(--hot)}
+</style>
+</head>
+<body>
+<main>
+<h1>Voice changer</h1>
+<p>Wear headphones, or the speaker will feed back into the mic.</p>
+<canvas id="scope" width="600" height="150"></canvas>
+<div id="grid"></div>
+<label>Pitch: <output id="val">0</output> semitones<input id="pitch" type="range" min="-12" max="12" value="0"></label>
+<button id="go">Start microphone</button>
+<p id="msg" role="status"></p>
+</main>
+<script>
+const worklet = `
+class P extends AudioWorkletProcessor{
+ static get parameterDescriptors(){return[{name:'ratio',defaultValue:1}]}
+ constructor(){super();this.b=new Float32Array(16384);this.w=0;this.p=0}
+ read(d){const x=(this.w-d+16384)%16384,i=x|0,f=x-i;return this.b[i]*(1-f)+this.b[(i+1)%16384]*f}
+ process(I,O,pm){const i=I[0][0],o=O[0][0],r=pm.ratio[0],N=2048;
+  for(let n=0;n<o.length;n++){this.b[this.w]=i?i[n]:0;
+   if(r===1)o[n]=this.b[this.w];else{
+    this.p=(this.p+(1-r)/N+1)%1;const q=(this.p+.5)%1;
+    o[n]=this.read(this.p*N+2)*Math.sin(Math.PI*this.p)**2+this.read(q*N+2)*Math.sin(Math.PI*q)**2}
+   this.w=(this.w+1)%16384}
+  for(let c=1;c<O[0].length;c++)O[0][c].set(o);
+  return true}}
+registerProcessor('p',P);`;
+
+// name: [semitones, robot, radio, echo]
+const presets = {Normal:[0,0,0,0],Deep:[-5,0,0,0],Chipmunk:[8,0,0,0],Monster:[-10,0,0,.3],Robot:[0,1,0,0],Radio:[0,0,1,0],Cave:[-2,0,0,.55],Alien:[5,1,0,.3]};
+const $ = id => document.getElementById(id);
+let current = 'Normal', ctx, stream, n;
+
+for (const name in presets) {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.onclick = () => { current = name; $('pitch').value = presets[name][0]; apply(); };
+  $('grid').append(b);
+}
+$('pitch').oninput = apply;
+
+function apply() {
+  const s = +$('pitch').value, [, robot, radio, echo] = presets[current];
+  $('val').textContent = s;
+  for (const b of $('grid').children) b.setAttribute('aria-pressed', b.textContent === current);
+  if (!n) return;
+  n.shift.parameters.get('ratio').value = 2 ** (s / 12);
+  n.ring.gain.value = robot ? 0 : 1;
+  n.depth.gain.value = robot ? 1.5 : 0;
+  n.hp.frequency.value = radio ? 500 : 20;
+  n.lp.frequency.value = radio ? 2500 : 18000;
+  n.wet.gain.value = echo;
+}
+
+function stop() {
+  stream?.getTracks().forEach(t => t.stop());
+  ctx?.close(); ctx = stream = n = null;
+  $('go').textContent = 'Start microphone';
+}
+
+$('go').onclick = async () => {
+  if (ctx) return stop();
+  $('go').disabled = true;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:true,autoGainControl:false}});
+    ctx = new AudioContext({latencyHint:'interactive'});
+    await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([worklet],{type:'text/javascript'})));
+    const src = ctx.createMediaStreamSource(stream);
+    n = {shift:new AudioWorkletNode(ctx,'p'), ring:ctx.createGain(), depth:ctx.createGain(),
+         hp:ctx.createBiquadFilter(), lp:ctx.createBiquadFilter(), wet:ctx.createGain()};
+    n.hp.type = 'highpass'; n.lp.type = 'lowpass';
+    const osc = ctx.createOscillator(); osc.frequency.value = 50; osc.connect(n.depth).connect(n.ring.gain); osc.start();
+    const delay = ctx.createDelay(); delay.delayTime.value = .18;
+    const fb = ctx.createGain(); fb.gain.value = .4;
+    const out = ctx.createDynamicsCompressor(), an = ctx.createAnalyser();
+    src.connect(n.shift).connect(n.ring).connect(n.hp).connect(n.lp).connect(out);
+    n.lp.connect(delay).connect(n.wet).connect(out);
+    delay.connect(fb).connect(delay);
+    out.connect(an).connect(ctx.destination);
+    apply();
+    $('go').textContent = 'Stop'; $('msg').textContent = '';
+    const data = new Uint8Array(an.fftSize), c = $('scope').getContext('2d'), live = ctx;
+    (function draw() {
+      if (ctx !== live) return;
+      an.getByteTimeDomainData(data);
+      c.clearRect(0,0,600,150); c.strokeStyle = '#e2386f'; c.lineWidth = 3; c.beginPath();
+      for (let i = 0; i < 600; i++) c.lineTo(i, data[i*3] / 255 * 150);
+      c.stroke(); requestAnimationFrame(draw);
+    })();
+  } catch (e) {
+    stop();
+    $('msg').textContent = 'Could not start the mic (' + e.name + '). Allow microphone access and open this page over https or localhost.';
+  }
+  $('go').disabled = false;
+};
+apply();
+</script>
+</body>
+</html>
